@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from reply_plugins.openai_api import Plugin
+from token_usage import TokenUsage
 
 
 def completion(text='{"reply":"谢谢分享"}', **message_fields):
@@ -83,6 +84,24 @@ class TestAPI(unittest.TestCase):
             self.response = (200, {}, completion(text))
             with self.assertRaisesRegex(RuntimeError, "无效"):
                 plugin.suggest("评论")
+
+    def test_usage_survives_rejected_model_output(self):
+        body = completion(tool_calls=[{"id": "call"}])
+        body["usage"] = {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
+        self.response = (200, {}, body)
+        usage = TokenUsage()
+        with self.assertRaisesRegex(RuntimeError, "已拦截"):
+            self.plugin().suggest("评论", usage)
+        self.assertEqual(usage, TokenUsage(10, 3, 13))
+
+    def test_responses_usage_without_reported_total(self):
+        body = {"status": "completed", "usage": {"input_tokens": 12, "output_tokens": 5},
+                "output": [{"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": '{"reply":null}'}]}]}
+        self.response = (200, {}, body)
+        usage = TokenUsage()
+        self.assertIsNone(self.plugin("responses").suggest("评论", usage))
+        self.assertEqual(usage, TokenUsage(12, 5, 17))
 
     def test_redirects_and_errors_do_not_expose_credentials(self):
         plugin = self.plugin()

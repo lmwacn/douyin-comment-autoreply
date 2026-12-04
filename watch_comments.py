@@ -14,6 +14,7 @@ from douyin_setup import find_or_install
 from reply_plugins.codex import DEFAULT_MODEL, Plugin as CodexPlugin
 from reply_plugins.openai_api import Plugin as APIPlugin
 from reply_store import Store
+from token_usage import TokenUsage, usage_summary
 
 
 POLL_INTERVAL = 20
@@ -27,13 +28,17 @@ def notice(message):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="选择一条或多条抖音作品并开启自动回复")
-    parser.add_argument("--backend", choices=("codex", "api"), default="codex",
+    parser.add_argument("command", nargs="?", choices=["usage"], help="usage 查询累计 Token 用量")
+    parser.add_argument("--backend", choices=("codex", "api"),
                         help="回复后端（默认 codex）")
     parser.add_argument("--model", help=f"模型名称（Codex 默认 {DEFAULT_MODEL}，API 必填）")
     parser.add_argument("--api-protocol", choices=("chat", "responses"),
                         help="API 协议（默认 chat）")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite 状态文件")
     args = parser.parse_args()
+    if args.command == "usage" and any((args.backend, args.model is not None, args.api_protocol)):
+        parser.error("usage 查询支持 --db，生成选项仅用于自动回复")
+    args.backend = args.backend or "codex"
     if args.model is not None:
         args.model = args.model.strip()
         if not args.model:
@@ -104,13 +109,16 @@ class AutoReply:
         for row in store.queue(self.video_id, "new"):
             if self.stop.is_set():
                 return
+            usage = TokenUsage()
             try:
-                draft = self.plugin.suggest(row["text"])
+                draft = self.plugin.suggest(row["text"], usage)
                 if draft is not None and (not isinstance(draft, str) or not draft.strip()):
                     raise ValueError("插件须返回非空回复或 None")
             except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                 notice(f"评论 {row['comment_id']} 生成失败：{error}。下轮再试")
                 continue
+            finally:
+                store.record_usage(self.plugin.backend, self.plugin.model, usage)
             if draft is None:
                 if store.transition(row, "skipped"):
                     notice(f"评论 {row['comment_id']} 无合适回复，已跳过")
@@ -208,6 +216,19 @@ def main():
     args = parse_args()
     os.umask(0o077)
     try:
+        db = args.db.expanduser()
+        if args.command == "usage":
+            rows = usage_summary(db)
+            if not rows:
+                notice("暂无 Token 用量记录")
+                return 0
+            notice("后端 / 模型 | 调用次数 | 有总量的次数 | 已知输入 | 已知输出 | 已知总量")
+            for backend, model, *values in rows:
+                counts = " | ".join("—" if v is None else f"{v:,}" for v in values)
+                notice(f"{backend} / {model} | {counts}")
+            known = [row[-1] for row in rows if row[-1] is not None]
+            notice(f"已知 Token 合计：{sum(known):,}" if known else "尚无已知 Token 总量")
+            return 0
         executable = find_or_install()
         if executable is None:
             return 0
@@ -223,7 +244,6 @@ def main():
         video_ids = select_videos(client.videos())
         if not video_ids:
             return 0
-        db = args.db.expanduser()
         db.parent.mkdir(parents=True, exist_ok=True)
         with closing(Store(db, account)) as store:
             store.initialize()

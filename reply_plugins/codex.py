@@ -76,6 +76,8 @@ def parse_reply(stdout: str) -> Optional[str]:
 
 
 class Plugin:
+    backend = "codex"
+
     def __init__(self, model: str = DEFAULT_MODEL):
         if sys.platform != "darwin" or not SANDBOX.is_file():
             raise RuntimeError("Codex 回复插件需要 macOS 进程隔离，自动回复无法启动")
@@ -83,7 +85,7 @@ class Plugin:
         self.model = model
         self.auth_file = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
 
-    def suggest(self, comment: str) -> Optional[str]:
+    def suggest(self, comment: str, usage=None) -> Optional[str]:
         prompt = REPLY_INSTRUCTIONS + "\n评论：" + json.dumps(comment, ensure_ascii=False)
         with tempfile.TemporaryDirectory(prefix="douyin-reply-") as directory:
             root = Path(directory).resolve()
@@ -118,6 +120,14 @@ class Plugin:
                 cwd=workspace, env=env,
                 timeout=120,
             )
+            if usage is not None:
+                for line in result.stdout.splitlines():
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and event.get("type") == "turn.completed":
+                        usage.read(event.get("usage"), "input_tokens", "output_tokens")
             if result.returncode:
                 raise RuntimeError(f"隔离的 Codex 未生成回复（退出码 {result.returncode}）")
             return parse_reply(result.stdout)

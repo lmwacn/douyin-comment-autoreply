@@ -20,6 +20,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Plugin:
+    backend = "api"
+
     def __init__(self, model: str, protocol: str):
         self.model = model
         self.protocol = protocol
@@ -35,7 +37,7 @@ class Plugin:
         self.url = base_url + ENDPOINTS[protocol]
         self.opener = build_opener(NoRedirect())
 
-    def suggest(self, comment: str) -> Optional[str]:
+    def suggest(self, comment: str, usage=None) -> Optional[str]:
         if self.protocol == "chat":
             payload = {
                 "model": self.model,
@@ -67,6 +69,9 @@ class Plugin:
             raise RuntimeError("模型 API 响应过大")
         try:
             data = json.loads(body)
+            if usage is not None and isinstance(data, dict):
+                keys = ("prompt_tokens", "completion_tokens") if self.protocol == "chat" else ("input_tokens", "output_tokens")
+                usage.read(data.get("usage"), *keys)
             if not isinstance(data, dict) or data.get("error"):
                 raise ValueError("错误响应")
             if self.protocol == "chat":

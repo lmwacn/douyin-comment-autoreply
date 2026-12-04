@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from douyin_client import DouyinError
 from reply_store import Store
+from token_usage import usage_summary
 from watch_comments import AutoReply, select_videos, watch
 
 
@@ -43,7 +44,10 @@ class FakeDouyin:
 
 
 class FakePlugin:
-    def suggest(self, comment):
+    backend = "api"
+    model = "test"
+
+    def suggest(self, comment, usage):
         if comment == "无需回复":
             return None
         return "自动回复：" + comment
@@ -113,6 +117,25 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual(set(self.client.queried_videos), {"101"})
         self.assertEqual([(video, parent, reply["text"]) for video, parent, reply in self.client.replies],
                          [("101", "202", "自动回复：一条新评论")])
+
+    def test_usage_counts_attempts_and_queries_existing_database(self):
+        auto = self.auto()
+        with closing(self.store()) as store, redirect_stdout(StringIO()):
+            auto.poll_once(store)
+            self.add_comment("202", "新评论")
+            auto.poll_once(store)
+            with patch.object(auto.plugin, "suggest", side_effect=RuntimeError("请求失败")):
+                auto.generate(store)
+            def skip(comment, usage):
+                usage.read({"prompt_tokens": 3, "completion_tokens": 1}, "prompt_tokens", "completion_tokens")
+                return None
+            with patch.object(auto.plugin, "suggest", side_effect=skip):
+                auto.generate(store)
+            auto.generate(store)
+        self.assertEqual(usage_summary(self.db), [("api", "test", 2, 1, 3, 1, 4)])
+        missing = self.db.with_name("missing.sqlite")
+        self.assertEqual(usage_summary(missing), [])
+        self.assertFalse(missing.exists())
 
     def test_first_enable_leaves_legacy_manual_draft_unpublished(self):
         with closing(self.store()) as store, redirect_stdout(StringIO()):

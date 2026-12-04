@@ -26,8 +26,19 @@ class Store:
                 attempt_at INTEGER,
                 PRIMARY KEY (account, video_id, comment_id)
             );
+            CREATE TABLE IF NOT EXISTS token_usage (
+                backend TEXT NOT NULL, model TEXT NOT NULL,
+                input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER
+            );
             CREATE INDEX IF NOT EXISTS comments_video_queue ON comments (account, video_id, state);
         """)
+
+    def record_usage(self, backend, model, usage):
+        with self.db:
+            self.db.execute(
+                "INSERT INTO token_usage (backend, model, input_tokens, output_tokens, total_tokens) "
+                "VALUES (?, ?, ?, ?, ?)", (backend, model, usage.input, usage.output, usage.total),
+            )
 
     def record_poll(self, video_id, comments):
         with self.db:
