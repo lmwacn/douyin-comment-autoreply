@@ -69,7 +69,16 @@ API 模式默认调用 `/chat/completions`，选择 `responses` 时调用 `/resp
 
 运行 `python3 watch_comments.py usage` 查看当前状态库内所有账号和作品的累计用量。使用自定义数据库时，运行 `python3 watch_comments.py usage --db 路径`。查询无需登录或模型密钥。
 
-结果按后端和模型分组。API 读取响应中的 `usage`，Codex CLI 读取本工具启动的单轮任务的 `turn.completed.usage`。总量优先采用上报值，也可由输入和输出相加得到。缓存输入包含在输入中。每次生成单独记录，包括跳过、失败及后续重试。缺失字段显示为 `—`，各列只合计已知值。记录从升级后开始。
+默认按后端和模型分组。要比较各作品或查看某条作品的模型明细，可运行以下命令。作品 ID 来自选片菜单标题后的方括号。
+
+```bash
+python3 watch_comments.py usage --by-video
+python3 watch_comments.py usage --video-id 123456789
+```
+
+升级后重启监听，新产生的用量会关联到对应作品。此前的记录仍计入总量，在按作品汇总时列为“未归属作品（旧记录）”。
+
+API 读取响应中的 `usage`，Codex CLI 读取本工具启动的单轮任务的 `turn.completed.usage`。总量优先采用上报值，也可由输入和输出相加得到。缓存输入包含在输入中。每次生成单独记录，包括跳过、失败及后续重试。缺失字段显示为 `—`，各列只合计已知值。记录从升级后开始。
 
 ## 让 AI 帮你安装
 

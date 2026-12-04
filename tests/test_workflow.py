@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from douyin_client import DouyinError
 from reply_store import Store
-from token_usage import usage_summary
+from token_usage import TokenUsage, usage_summary
 from watch_comments import AutoReply, select_videos, watch
 
 
@@ -133,9 +133,30 @@ class TestWorkflow(unittest.TestCase):
                 auto.generate(store)
             auto.generate(store)
         self.assertEqual(usage_summary(self.db), [("api", "test", 2, 1, 3, 1, 4)])
+        self.assertEqual(usage_summary(self.db, by_video=True), [("101", 2, 1, 3, 1, 4)])
         missing = self.db.with_name("missing.sqlite")
         self.assertEqual(usage_summary(missing), [])
         self.assertFalse(missing.exists())
+
+    def test_per_video_usage_across_schema_upgrade(self):
+        legacy = self.db.with_name("legacy.sqlite")
+        with closing(Store(legacy, "owner")) as store:
+            store.db.executescript("""
+                CREATE TABLE token_usage (backend TEXT, model TEXT, input_tokens INTEGER,
+                                          output_tokens INTEGER, total_tokens INTEGER);
+                INSERT INTO token_usage VALUES ('api', 'model', 8, 2, 10);
+            """)
+            old = (None, 1, 1, 8, 2, 10)
+            self.assertEqual(usage_summary(legacy, by_video=True), [old])
+            self.assertEqual(usage_summary(legacy, video_id="101"), [])
+            store.initialize()
+            store.record_usage("101", "api", "model", TokenUsage(2, 1, 3))
+            store.record_usage("101", "codex", "other", TokenUsage(5, 2, 7))
+            store.record_usage("102", "api", "model", TokenUsage())
+        self.assertEqual(usage_summary(legacy, by_video=True),
+                         [old, ("101", 2, 2, 7, 3, 10), ("102", 1, 0, None, None, None)])
+        self.assertEqual(usage_summary(legacy, video_id="101"),
+                         [("api", "model", 1, 1, 2, 1, 3), ("codex", "other", 1, 1, 5, 2, 7)])
 
     def test_first_enable_leaves_legacy_manual_draft_unpublished(self):
         with closing(self.store()) as store, redirect_stdout(StringIO()):

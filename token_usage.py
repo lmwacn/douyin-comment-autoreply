@@ -27,14 +27,19 @@ class TokenUsage:
             self.total = self.input + self.output
 
 
-def usage_summary(path):
+def usage_summary(path, *, by_video=False, video_id=None):
     if not path.exists():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='token_usage'").fetchone():
+        columns = {column[1] for column in db.execute("PRAGMA table_info(token_usage)")}
+        if not columns or (video_id is not None and "video_id" not in columns):
             return []
-        return db.execute("""
-            SELECT backend, model, COUNT(*), COUNT(total_tokens), SUM(input_tokens),
+        group = "backend, model"
+        if by_video:
+            group = "video_id" if "video_id" in columns else "NULL"
+        condition = "WHERE video_id = ?" if video_id is not None else ""
+        return db.execute(f"""
+            SELECT {group}, COUNT(*), COUNT(total_tokens), SUM(input_tokens),
                    SUM(output_tokens), SUM(total_tokens)
-            FROM token_usage GROUP BY backend, model ORDER BY backend, model
-        """).fetchall()
+            FROM token_usage {condition} GROUP BY {group} ORDER BY {group}
+        """, (video_id,) if video_id is not None else ()).fetchall()

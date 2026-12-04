@@ -35,9 +35,14 @@ def parse_args():
     parser.add_argument("--api-protocol", choices=("chat", "responses"),
                         help="API 协议（默认 chat）")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite 状态文件")
+    filters = parser.add_mutually_exclusive_group()
+    filters.add_argument("--by-video", action="store_true", help="usage 按作品汇总")
+    filters.add_argument("--video-id", metavar="ID", help="usage 查看指定作品的模型用量")
     args = parser.parse_args()
+    if args.command != "usage" and (args.by_video or args.video_id is not None):
+        parser.error("--by-video 和 --video-id 仅用于 usage 查询")
     if args.command == "usage" and any((args.backend, args.model is not None, args.api_protocol)):
-        parser.error("usage 查询支持 --db，生成选项仅用于自动回复")
+        parser.error("生成选项仅用于自动回复")
     args.backend = args.backend or "codex"
     if args.model is not None:
         args.model = args.model.strip()
@@ -118,7 +123,7 @@ class AutoReply:
                 notice(f"评论 {row['comment_id']} 生成失败：{error}。下轮再试")
                 continue
             finally:
-                store.record_usage(self.plugin.backend, self.plugin.model, usage)
+                store.record_usage(self.video_id, self.plugin.backend, self.plugin.model, usage)
             if draft is None:
                 if store.transition(row, "skipped"):
                     notice(f"评论 {row['comment_id']} 无合适回复，已跳过")
@@ -218,14 +223,17 @@ def main():
     try:
         db = args.db.expanduser()
         if args.command == "usage":
-            rows = usage_summary(db)
+            rows = usage_summary(db, by_video=args.by_video, video_id=args.video_id)
             if not rows:
-                notice("暂无 Token 用量记录")
+                notice("该作品暂无可归属的 Token 用量记录" if args.video_id is not None else "暂无 Token 用量记录")
                 return 0
-            notice("后端 / 模型 | 调用次数 | 有总量的次数 | 已知输入 | 已知输出 | 已知总量")
-            for backend, model, *values in rows:
+            label = "作品 ID" if args.by_video else "后端 / 模型"
+            notice(f"{label} | 调用次数 | 有总量的次数 | 已知输入 | 已知输出 | 已知总量")
+            for *keys, calls, reported, inputs, outputs, total in rows:
+                name = " / ".join(key if key is not None else "未归属作品（旧记录）" for key in keys)
+                values = (calls, reported, inputs, outputs, total)
                 counts = " | ".join("—" if v is None else f"{v:,}" for v in values)
-                notice(f"{backend} / {model} | {counts}")
+                notice(f"{name} | {counts}")
             known = [row[-1] for row in rows if row[-1] is not None]
             notice(f"已知 Token 合计：{sum(known):,}" if known else "尚无已知 Token 总量")
             return 0

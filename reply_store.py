@@ -27,17 +27,24 @@ class Store:
                 PRIMARY KEY (account, video_id, comment_id)
             );
             CREATE TABLE IF NOT EXISTS token_usage (
-                backend TEXT NOT NULL, model TEXT NOT NULL,
+                video_id TEXT, backend TEXT NOT NULL, model TEXT NOT NULL,
                 input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER
             );
             CREATE INDEX IF NOT EXISTS comments_video_queue ON comments (account, video_id, state);
         """)
 
-    def record_usage(self, backend, model, usage):
+        with self.db:
+            # 串行检查并升级，避免两个监听进程同时添加同一列。
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = self.db.execute("PRAGMA table_info(token_usage)")
+            if not any(column["name"] == "video_id" for column in columns):
+                self.db.execute("ALTER TABLE token_usage ADD COLUMN video_id TEXT")
+
+    def record_usage(self, video_id, backend, model, usage):
         with self.db:
             self.db.execute(
-                "INSERT INTO token_usage (backend, model, input_tokens, output_tokens, total_tokens) "
-                "VALUES (?, ?, ?, ?, ?)", (backend, model, usage.input, usage.output, usage.total),
+                "INSERT INTO token_usage (video_id, backend, model, input_tokens, output_tokens, total_tokens) "
+                "VALUES (?, ?, ?, ?, ?, ?)", (video_id, backend, model, usage.input, usage.output, usage.total),
             )
 
     def record_poll(self, video_id, comments):
