@@ -1,0 +1,147 @@
+from contextlib import closing, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import time
+import unittest
+from unittest.mock import patch
+
+from douyin_client import DouyinError
+from reply_store import Store
+from watch_comments import AutoReply, select_video
+
+
+class FakeDouyin:
+    def __init__(self):
+        self.top_level = {"101": [{"cid": "201", "text": "已有评论"}], "102": []}
+        self.replies = []
+        self.fail_after_send = False
+        self.user = "owner"
+        self.queried_videos = []
+
+    def comments(self, video_id, comment_id=None):
+        if comment_id is None:
+            self.queried_videos.append(video_id)
+            return iter(self.top_level[video_id])
+        if self.fail_after_send:
+            raise DouyinError("回复列表暂不可读")
+        return (reply for target, parent, reply in self.replies
+                if (target, parent) == (video_id, comment_id))
+
+    def account(self):
+        return self.user, "测试账号"
+
+    def reply(self, video_id, comment_id, text):
+        self.replies.append((video_id, comment_id, {
+            "user": {"sec_uid": self.user},
+            "text": text,
+            "create_time": int(time()),
+        }))
+        if self.fail_after_send:
+            raise DouyinError("发送后响应超时")
+
+
+class FakePlugin:
+    def suggest(self, comment):
+        if comment == "无需回复":
+            return None
+        return "自动回复：" + comment
+
+
+class TestWorkflow(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db = Path(directory.name, "state.sqlite3")
+        self.client = FakeDouyin()
+        with closing(self.store()) as store:
+            store.initialize()
+
+    def store(self):
+        return Store(self.db, "owner")
+
+    def auto(self):
+        return AutoReply(self.client, "owner", "101", self.db, FakePlugin())
+
+    def add_comment(self, cid, text, video_id="101"):
+        self.client.top_level[video_id].append({"cid": cid, "text": text})
+
+    def test_selection_requires_confirmation_and_supports_next_page(self):
+        videos = [(str(i), f"作品{i}") for i in range(1, 13)]
+        with redirect_stdout(StringIO()), patch("builtins.input", side_effect=["n", "2", "", "1", "y"]):
+            self.assertEqual(select_video(iter(videos)), "11")
+
+    def test_selected_video_only_and_automatic_reply_once_after_restart(self):
+        auto = self.auto()
+        with closing(self.store()) as store, redirect_stdout(StringIO()):
+            self.assertTrue(auto.poll_once(store))
+            self.assertFalse(store.queue("101", "new"))
+            self.add_comment("202", "一条新评论")
+            self.add_comment("203", "无需回复")
+            self.add_comment("204", "其他作品", "102")
+            auto.poll_once(store)
+            auto.generate(store)
+            drafts = store.queue("101", "draft")
+            self.assertEqual([row["comment_id"] for row in drafts], ["202"])
+            auto.send(store, drafts[0])
+            self.assertEqual(len(store.queue("101", "skipped")), 1)
+
+        restarted = self.auto()
+        with closing(self.store()) as store, redirect_stdout(StringIO()):
+            restarted.poll_once(store)
+            restarted.generate(store)
+            self.assertFalse(store.queue("101", "draft"))
+        self.assertEqual(set(self.client.queried_videos), {"101"})
+        self.assertEqual([(video, parent, reply["text"]) for video, parent, reply in self.client.replies],
+                         [("101", "202", "自动回复：一条新评论")])
+
+    def test_first_enable_leaves_legacy_manual_draft_unpublished(self):
+        with closing(self.store()) as store, redirect_stdout(StringIO()):
+            with store.db:
+                store.db.execute(
+                    """INSERT INTO comments (account, video_id, comment_id, text, state, draft)
+                       VALUES ('owner', '101', '201', '旧评论', 'draft', '旧版待确认文案')"""
+                )
+            self.auto().poll_once(store)
+            self.assertFalse(store.queue("101", "draft"))
+            self.assertFalse(self.client.replies)
+
+    def test_lost_response_remains_unconfirmed_after_restart_and_is_reconciled(self):
+        auto = self.auto()
+        with closing(self.store()) as store, redirect_stdout(StringIO()):
+            auto.poll_once(store)
+            self.add_comment("202", "新评论")
+            auto.poll_once(store)
+            auto.generate(store)
+            draft = store.queue("101", "draft")[0]
+            self.client.fail_after_send = True
+            auto.send(store, draft)
+
+        restarted = self.auto()
+        with closing(self.store()) as store, redirect_stdout(StringIO()):
+            restarted.poll_once(store)
+            self.assertFalse(store.queue("101", "draft"))
+            pending = store.queue("101", "uncertain")
+            self.assertEqual(len(pending), 1)
+            self.assertFalse(restarted.send(store, draft))
+            self.assertEqual(len(self.client.replies), 1)
+            self.client.fail_after_send = False
+            restarted.check_reply(store, pending[0])
+            self.assertFalse(store.queue("101", "uncertain"))
+            self.assertEqual(len(store.queue("101", "sent")), 1)
+
+    def test_account_change_stops_auto_send(self):
+        auto = self.auto()
+        with closing(self.store()) as store, redirect_stdout(StringIO()):
+            auto.poll_once(store)
+            self.add_comment("202", "新评论")
+            auto.poll_once(store)
+            auto.generate(store)
+            self.client.user = "different-account"
+            with self.assertRaisesRegex(RuntimeError, "登录账号已变更"):
+                auto.send(store, store.queue("101", "draft")[0])
+            self.assertFalse(self.client.replies)
+
+
+if __name__ == "__main__":
+    unittest.main()
