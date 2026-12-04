@@ -2,13 +2,14 @@ from contextlib import closing, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import time
 import unittest
 from unittest.mock import patch
 
 from douyin_client import DouyinError
 from reply_store import Store
-from watch_comments import AutoReply, select_video
+from watch_comments import AutoReply, select_videos, watch
 
 
 class FakeDouyin:
@@ -61,15 +62,33 @@ class TestWorkflow(unittest.TestCase):
         return Store(self.db, "owner")
 
     def auto(self):
-        return AutoReply(self.client, "owner", "101", self.db, FakePlugin())
+        return AutoReply(self.client, "owner", "101", FakePlugin(), Event())
 
     def add_comment(self, cid, text, video_id="101"):
         self.client.top_level[video_id].append({"cid": cid, "text": text})
 
     def test_selection_requires_confirmation_and_supports_next_page(self):
         videos = [(str(i), f"作品{i}") for i in range(1, 13)]
-        with redirect_stdout(StringIO()), patch("builtins.input", side_effect=["n", "2", "", "1", "y"]):
-            self.assertEqual(select_video(iter(videos)), "11")
+        with redirect_stdout(StringIO()), patch("builtins.input", side_effect=["n", "13", "2", "", "1，11 1", "y"]):
+            self.assertEqual(select_videos(iter(videos)), ["1", "11"])
+
+    def test_watch_multiple_videos_after_restart(self):
+        with closing(self.store()) as store, redirect_stdout(StringIO()):
+            for video_id in ("101", "102"):
+                store.record_poll(video_id, self.client.comments(video_id))
+                self.add_comment("shared", video_id, video_id)
+            self.client.queried_videos.clear()
+            def reply_and_stop(video_id, comment_id, text):
+                FakeDouyin.reply(self.client, video_id, comment_id, text)
+                if len(self.client.replies) == 2:
+                    raise KeyboardInterrupt
+
+            with patch.object(self.client, "reply", side_effect=reply_and_stop):
+                with self.assertRaises(KeyboardInterrupt):
+                    watch(self.client, "owner", ["101", "102"], self.db, FakePlugin(), store)
+            self.assertEqual(self.client.queried_videos, ["101", "102"])
+            self.assertEqual([(v, c, r["text"]) for v, c, r in self.client.replies],
+                             [(v, "shared", "自动回复：" + v) for v in ("101", "102")])
 
     def test_selected_video_only_and_automatic_reply_once_after_restart(self):
         auto = self.auto()

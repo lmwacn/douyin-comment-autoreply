@@ -26,7 +26,7 @@ def notice(message):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="选择一条抖音作品并开启自动回复")
+    parser = argparse.ArgumentParser(description="选择一条或多条抖音作品并开启自动回复")
     parser.add_argument("--backend", choices=("codex", "api"), default="codex",
                         help="回复后端（默认 codex）")
     parser.add_argument("--model", help=f"模型名称（Codex 默认 {DEFAULT_MODEL}，API 必填）")
@@ -45,44 +45,47 @@ def parse_args():
     return args
 
 
-def select_video(videos):
-    page_size = 10
-    page = list(islice(videos, page_size))
+def select_videos(videos):
+    visible = {}
+    page = list(islice(videos, 10))
     if not page:
         notice("当前账号没有可选择的作品")
-        return None
+        return []
 
     while True:
-        for index, (video_id, title) in enumerate(page, 1):
+        for index, (video_id, title) in enumerate(page, len(visible) + 1):
+            visible[str(index)] = (video_id, title)
             notice(f"{index:>2}. {title or '无标题'}  [{video_id}]")
-        choice = input("输入作品序号，n 下一页，q 退出 > ").strip()
+        page = []
+        choice = input("输入已显示的作品序号（多选用逗号或空格分隔），n 下一页，q 退出 > ").strip()
         if choice == "q":
-            return None
+            return []
         if choice == "n":
-            next_page = list(islice(videos, page_size))
-            if next_page:
-                page = next_page
-            else:
+            page = list(islice(videos, 10))
+            if not page:
                 notice("已到最后一页")
-        elif re.fullmatch(r"[1-9][0-9]?", choice) and int(choice) <= len(page):
-            selected = page[int(choice) - 1]
-            notice(f"选择的作品：{selected[1] or '无标题'} [{selected[0]}]")
-            if input("为这条作品的新评论开启自动公开回复？输入 y 确认 > ").strip() == "y":
-                return selected[0]
-        else:
-            notice("请输入当前页的作品序号")
+            continue
+        numbers = re.split(r"[,，\s]+", choice)
+        if any(number not in visible for number in numbers):
+            notice("请输入已显示的作品序号")
+            continue
+        selected = dict(visible[number] for number in numbers)
+        notice(f"已选 {len(selected)} 条作品")
+        for video_id, title in selected.items():
+            notice(f"{title or '无标题'}  [{video_id}]")
+        if input("为以上作品的新评论开启自动公开回复？输入 y 确认 > ").strip() == "y":
+            return list(selected)
 
 
 class AutoReply:
-    def __init__(self, client, account, video_id, db, plugin):
+    def __init__(self, client, account, video_id, plugin, stop):
         self.client = client
         self.account = account
         self.video_id = video_id
-        self.db = db
         self.plugin = plugin
-        self.stop = Event()
+        self.stop = stop
         self.updated = Event()
-        self.poll_error = None
+        self.reconciled = False
 
     def poll_once(self, store):
         try:
@@ -92,22 +95,10 @@ class AutoReply:
             notice(f"作品 {self.video_id} 查询失败：{error}。20 秒后重试")
             return False
         if baseline:
-            notice(f"已记录 {len(comments)} 条已有评论，开始等待新评论")
+            notice(f"作品 {self.video_id} 已记录 {len(comments)} 条已有评论，开始等待新评论")
         elif count:
-            notice(f"发现 {count} 条新评论")
+            notice(f"作品 {self.video_id} 发现 {count} 条新评论")
         return True
-
-    def poll(self):
-        try:
-            with closing(Store(self.db, self.account)) as store:
-                while not self.stop.is_set():
-                    if self.poll_once(store):
-                        self.updated.set()
-                    self.stop.wait(POLL_INTERVAL)
-        except sqlite3.Error as error:
-            self.poll_error = error
-            self.stop.set()
-            self.updated.set()
 
     def generate(self, store):
         for row in store.queue(self.video_id, "new"):
@@ -165,27 +156,52 @@ class AutoReply:
             notice(f"查询回复失败：{error}")
         notice(f"评论 {row['comment_id']} 的发送结果待核对，工具不会重发")
 
-    def run(self, store):
-        Thread(target=self.poll, daemon=True).start()
+    def process(self, store):
+        if not self.reconciled:
+            for row in store.queue(self.video_id, "uncertain"):
+                self.check_reply(store, row)
+            self.reconciled = True
+        self.generate(store)
+        for row in store.queue(self.video_id, "draft"):
+            if self.stop.is_set() or not self.send(store, row):
+                break
+
+
+def watch(client, account, video_ids, db, plugin, store):
+    stop = Event()
+    updated = Event()
+    jobs = [AutoReply(client, account, video_id, plugin, stop) for video_id in video_ids]
+    errors = []
+
+    def poll():
         try:
-            ready = False
-            while not self.stop.is_set():
-                self.updated.wait()
-                self.updated.clear()
-                if self.stop.is_set():
-                    break
-                if not ready:
-                    for row in store.queue(self.video_id, "uncertain"):
-                        self.check_reply(store, row)
-                    ready = True
-                self.generate(store)
-                for row in store.queue(self.video_id, "draft"):
-                    if self.stop.is_set() or not self.send(store, row):
-                        break
-            if self.poll_error is not None:
-                raise self.poll_error
-        finally:
-            self.stop.set()
+            with closing(Store(db, account)) as reader:
+                while not stop.is_set():
+                    for job in jobs:
+                        if stop.is_set():
+                            return
+                        if job.poll_once(reader):
+                            job.updated.set()
+                            updated.set()
+                    stop.wait(POLL_INTERVAL)
+        except Exception as error:
+            errors.append(error)
+            stop.set()
+            updated.set()
+
+    Thread(target=poll, daemon=True).start()
+    try:
+        while not stop.is_set():
+            updated.wait()
+            updated.clear()
+            for job in jobs:
+                if job.updated.is_set() and not stop.is_set():
+                    job.updated.clear()
+                    job.process(store)
+        if errors:
+            raise errors[0]
+    finally:
+        stop.set()
 
 
 def main():
@@ -204,15 +220,15 @@ def main():
         account, nickname = client.account()
         notice(f"当前账号：{nickname}")
         notice(f"回复后端：{args.backend} · 模型 {plugin.model}")
-        video_id = select_video(client.videos())
-        if video_id is None:
+        video_ids = select_videos(client.videos())
+        if not video_ids:
             return 0
         db = args.db.expanduser()
         db.parent.mkdir(parents=True, exist_ok=True)
         with closing(Store(db, account)) as store:
             store.initialize()
-            notice(f"已开启作品 {video_id} 的自动回复，按 Ctrl+C 停止")
-            AutoReply(client, account, video_id, db, plugin).run(store)
+            notice(f"已开启 {len(video_ids)} 条作品的自动回复，按 Ctrl+C 停止")
+            watch(client, account, video_ids, db, plugin, store)
     except (KeyboardInterrupt, EOFError):
         notice("已停止")
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
